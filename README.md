@@ -2,10 +2,6 @@
 
 A browser-based trail-running route planner. Place waypoints on a map to follow nearby mapped trails, estimate distance and elevation gain, and export the track as a GPX file.
 
-## Run locally
-
-Open `index.html` in a browser. No build step or API key is required. To serve the app locally, run `python3 -m http.server 8000` from the project directory and open [localhost](http://localhost:8000).
-
 ## Plan a run
 
 1. Click the map to add your start and destination. Add intermediate points or drag a point to guide the route.
