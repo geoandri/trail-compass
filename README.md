@@ -1,12 +1,12 @@
 # trail-compass
 [Open trail-compass](https://geoandri.github.io/trail-compass/)
 
-A browser-based trail-running route planner. Place waypoints on a map to follow nearby mapped trails, estimate distance and elevation gain, and export the track as a GPX file.
+A browser-based trail-running route planner. Place waypoints on a map to follow nearby mapped trails, estimate distance, ascent and descent, and export the track as a GPX file.
 
 ## Plan a run
 
 1. Click the map to add your start and destination. Add intermediate points or drag a point to guide the route.
-2. Check the distance and estimated elevation gain. Use **Reverse route** to swap directions or **Add return leg** to retrace the same trail.
+2. Check the distance and estimated uphill and downhill totals. Use **Reverse route** to swap directions or **Add return leg** to retrace the same trail.
 3. Choose **Save route** to keep a copy in this browser, or **Export GPX** to download the routed track with available elevation samples.
 
 ## Map and routing services

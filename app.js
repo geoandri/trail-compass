@@ -109,9 +109,21 @@ function distance(a,b) {
   const h=Math.sin((a[0]-b[0])*rad/2)**2+Math.cos(a[0]*rad)*Math.cos(b[0]*rad)*Math.sin((a[1]-b[1])*rad/2)**2;
   return 12742*Math.asin(Math.sqrt(Math.min(1,h)));
 }
+function routeDescent(route) {
+  if (route?.gain == null) return null;
+  if (route.descent != null) return route.descent;
+  // Ascent minus descent equals the net elevation change.
+  return Math.max(0, route.gain + route.track[0][2] - route.track.at(-1)[2]);
+}
+function elevationLabel(value, sign) {
+  if (!Number.isFinite(value)) return '—';
+  const meters = Math.round(value);
+  return (meters ? sign : '') + meters + ' m';
+}
 function render() {
   const line = track();
-  $('gain').textContent = routed?.gain != null ? Math.round(routed.gain) + ' m' : '—';
+  $('gain').textContent = elevationLabel(routed?.gain, '+');
+  $('descent').textContent = elevationLabel(routeDescent(routed), '−');
   $('reverse').disabled = line.length < 2;
   $('return').disabled = line.length < 2 || distance(line[0], line.at(-1)) < 0.00001;
   $('count').textContent=points.length;
@@ -146,9 +158,7 @@ function transformRoute(addReturn) {
   checkpoint();
   const line = routed.track;
   const gain = routed.gain;
-  // Descent equals ascent minus the net change in elevation.
-  const descent = routed.descent ?? (gain == null ? null :
-    Math.max(0, gain + line[0][2] - line.at(-1)[2]));
+  const descent = routeDescent(routed);
   const reversed = line.slice().reverse();
   const waypoints = points.slice().reverse();
   if (addReturn) {
@@ -181,9 +191,19 @@ map.onpointermove=e=>{
 };
 map.onpointerup=e=>{if(drag?.id!==e.pointerId)return;if(drawing&&!drag.moved&&drag.idx<0)add(position(...local(e)));drag=null};
 map.onpointercancel=()=>{drag=null};
-function scale(delta){zoom=Math.min(17,Math.max(2,zoom+delta));tiles()}
+function scale(delta, cursor) {
+  const nextZoom = Math.min(17, Math.max(2, zoom + delta));
+  if (nextZoom === zoom) return;
+  const anchor = cursor && position(...cursor);
+  zoom = nextZoom;
+  if (anchor) {
+    const [x, y] = project(anchor);
+    center = unproject(x + map.clientWidth / 2 - cursor[0], y + map.clientHeight / 2 - cursor[1]);
+  }
+  tiles();
+}
 $('plus').onclick=()=>scale(1);$('minus').onclick=()=>scale(-1);
-map.addEventListener('wheel',e=>{e.preventDefault();scale(-Math.sign(e.deltaY))},{passive:false});
+map.addEventListener('wheel',e=>{e.preventDefault();scale(-Math.sign(e.deltaY), local(e))},{passive:false});
 map.onkeydown=e=>{
   if(e.target!==map)return;
   const moves={ArrowLeft:[-80,0],ArrowRight:[80,0],ArrowUp:[0,-80],ArrowDown:[0,80]};
