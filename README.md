@@ -1,4 +1,5 @@
 # trail-compass
+[Open trail-compass](https://geoandri.github.io/trail-compass/)
 
 A browser-based trail-running route planner. Place waypoints on a map to follow nearby mapped trails, estimate distance and elevation gain, and export the track as a GPX file.
 
