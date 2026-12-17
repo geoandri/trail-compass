@@ -3,7 +3,56 @@ const $ = id => document.getElementById(id);
 const map = $('map'), rad = Math.PI / 180;
 let center = [37.962, 23.805], zoom = 14, points = [], history = [], future = [], drawing = true, drag, routeId;
 let routed = null, routingTimer, controller;
-const track = () => routed?.track || [];
+const routeSegments = (route = routed) => route?.segments || (route?.track ? [route.track] : []);
+
+function parseGpx(xml, filename) {
+  const {documentElement: root} = new DOMParser().parseFromString(xml, 'application/xml');
+  if (root.localName !== 'gpx') throw Error('Could not read this GPX file. Choose a valid GPX file.');
+
+  const children = (node, name) => Array.from(node?.children || []).filter(
+    child => child.namespaceURI === root.namespaceURI && (!name || child.localName === name)
+  );
+  const nameOf = node => children(node, 'name')[0]?.textContent.trim();
+  const paths = children(root).filter(node => node.localName === 'trk' || node.localName === 'rte');
+  const segments = [];
+  let name;
+  for (const path of paths) {
+    const groups = path.localName === 'trk'
+      ? children(path, 'trkseg').map(segment => children(segment, 'trkpt'))
+      : [children(path, 'rtept')];
+    for (const group of groups) {
+      if (!group.length) continue;
+      name ||= nameOf(path);
+      segments.push(group.map(point => {
+        const latitude = point.getAttribute('lat')?.trim(), longitude = point.getAttribute('lon')?.trim();
+        const lat = Number(latitude), lon = Number(longitude);
+        if (!latitude || !longitude || !Number.isFinite(lat) || Math.abs(lat) > 90 ||
+            !Number.isFinite(lon) || Math.abs(lon) > 180) {
+          throw Error('The GPX file contains invalid coordinates.');
+        }
+        const elevation = children(point, 'ele')[0]?.textContent.trim();
+        return elevation && Number.isFinite(Number(elevation)) ? [lat, lon, Number(elevation)] : [lat, lon];
+      }));
+    }
+  }
+  if (!segments.some(segment => segment.length >= 2)) {
+    throw Error('The GPX file needs a track segment or route with at least two points.');
+  }
+
+  let gain = 0, descent = 0;
+  for (const segment of segments) {
+    for (let i = 1; i < segment.length; i++) {
+      const change = segment[i][2] - segment[i - 1][2];
+      gain += Math.max(0, change);
+      descent += Math.max(0, -change);
+    }
+  }
+  return {
+    name: (name || nameOf(children(root, 'metadata')[0]) || nameOf(root) || filename.replace(/\.gpx$/i, '') || 'Untitled trail').slice(0, 100),
+    points: [segments[0][0].slice(0, 2), segments.at(-1).at(-1).slice(0, 2)],
+    routed: {segments, gain: Number.isFinite(gain) ? gain : null, descent: Number.isFinite(descent) ? descent : null}
+  };
+}
 
 function parseTrail(data) {
   const feature = data.features?.find(f => f.geometry?.type === 'LineString');
@@ -78,6 +127,38 @@ function position(x,y) {
   const [cx,cy] = project(center);
   return unproject(cx+x-map.clientWidth/2,cy+y-map.clientHeight/2);
 }
+function fitRoute(segments) {
+  const xs = [];
+  let top = Infinity, bottom = -Infinity;
+  for (const segment of segments) {
+    for (const point of segment) {
+      const [x, y] = project(point);
+      xs.push(x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+  }
+  xs.sort((a, b) => a - b);
+  const width = world();
+  // Fit the smallest wrapped longitude interval, including tracks across the antimeridian.
+  let left = xs[0], gap = xs[0] + width - xs.at(-1);
+  for (let i = 1; i < xs.length; i++) {
+    const nextGap = xs[i] - xs[i - 1];
+    if (nextGap > gap) {
+      left = xs[i];
+      gap = nextGap;
+    }
+  }
+  const span = width - gap;
+  const factor = Math.min(
+    Math.max(1, map.clientWidth - 80) / span,
+    Math.max(1, map.clientHeight - 80) / (bottom - top)
+  );
+  const previousZoom = zoom;
+  zoom = Math.min(17, Math.max(2, zoom + Math.floor(Math.log2(factor))));
+  const scale = 2 ** (zoom - previousZoom);
+  center = unproject((left + span / 2) * scale, (top + bottom) / 2 * scale);
+}
 function tiles() {
   const [cx,cy] = project(center), left = cx-map.clientWidth/2, top = cy-map.clientHeight/2;
   const n = 2 ** zoom, trail = $('layer').selectedIndex === 0;
@@ -102,8 +183,11 @@ function tiles() {
   overlay();
 }
 function overlay() {
-  const xy=points.map(screen), path=track().map(screen).map(v=>v.join(',')).join(' ');
-  $('overlay').innerHTML='<polyline points="'+path+'" fill="none" stroke="white" stroke-width="7"/><polyline points="'+path+'" fill="none" stroke="#ba4827" stroke-width="4"/>'+xy.map(([x,y],i)=>'<circle cx="'+x+'" cy="'+y+'" r="'+(i===0?7:5)+'" fill="'+(i===0?'#284e39':'#ba4827')+'" stroke="white" stroke-width="2"/>').join('');
+  const paths = routeSegments().map(segment => {
+    const path = segment.map(screen).map(point => point.join(',')).join(' ');
+    return '<polyline points="'+path+'" fill="none" stroke="white" stroke-width="7"/><polyline points="'+path+'" fill="none" stroke="#ba4827" stroke-width="4"/>';
+  }).join('');
+  $('overlay').innerHTML=paths+points.map(screen).map(([x,y],i)=>'<circle cx="'+x+'" cy="'+y+'" r="'+(i===0?7:5)+'" fill="'+(i===0?'#284e39':'#ba4827')+'" stroke="white" stroke-width="2"/>').join('');
 }
 function distance(a,b) {
   const h=Math.sin((a[0]-b[0])*rad/2)**2+Math.cos(a[0]*rad)*Math.cos(b[0]*rad)*Math.sin((a[1]-b[1])*rad/2)**2;
@@ -113,7 +197,8 @@ function routeDescent(route) {
   if (route?.gain == null) return null;
   if (route.descent != null) return route.descent;
   // Ascent minus descent equals the net elevation change.
-  return Math.max(0, route.gain + route.track[0][2] - route.track.at(-1)[2]);
+  const segments = routeSegments(route);
+  return Math.max(0, route.gain + segments[0][0][2] - segments.at(-1).at(-1)[2]);
 }
 function elevationLabel(value, sign) {
   if (!Number.isFinite(value)) return '—';
@@ -121,16 +206,19 @@ function elevationLabel(value, sign) {
   return (meters ? sign : '') + meters + ' m';
 }
 function render() {
-  const line = track();
+  const segments = routeSegments();
+  const hasPath = segments.length > 0;
+  const km = segments.reduce((total, segment) =>
+    total + segment.reduce((d, p, i) => i ? d + distance(segment[i - 1], p) : d, 0), 0);
   $('gain').textContent = elevationLabel(routed?.gain, '+');
   $('descent').textContent = elevationLabel(routeDescent(routed), '−');
-  $('reverse').disabled = line.length < 2;
-  $('return').disabled = line.length < 2 || distance(line[0], line.at(-1)) < 0.00001;
+  $('reverse').disabled = !hasPath;
+  $('return').disabled = !hasPath || distance(segments[0][0], segments.at(-1).at(-1)) < 0.00001;
   $('count').textContent=points.length;
-  $('distance').innerHTML=points.length >= 2 && !line.length ? '—' : line.reduce((d,p,i)=>i?d+distance(line[i-1],p):0,0).toFixed(2)+' <em>km</em>';
+  $('distance').innerHTML=points.length >= 2 && !hasPath ? '—' : km.toFixed(2)+' <em>km</em>';
   $('points').replaceChildren(...points.map(p=>{const li=document.createElement('li');li.textContent=p.map(v=>v.toFixed(5)).join(', ');return li}));
   $('undo').disabled=!history.length; $('redo').disabled=!future.length;
-  $('export').disabled=line.length<2; $('save').disabled=!points.length;
+  $('export').disabled=!hasPath; $('save').disabled=!points.length;
   overlay();
 }
 function snapshot() {
@@ -156,18 +244,19 @@ $('redo').onclick = () => restore(future, history);
 
 function transformRoute(addReturn) {
   checkpoint();
-  const line = routed.track;
+  const segments = routeSegments();
   const gain = routed.gain;
   const descent = routeDescent(routed);
-  const reversed = line.slice().reverse();
+  const reversed = segments.slice().reverse().map(segment => segment.slice().reverse());
   const waypoints = points.slice().reverse();
   if (addReturn) {
     points = points.concat(waypoints.slice(1));
     const total = gain == null ? null : gain + descent;
-    routed = {track: line.concat(reversed.slice(1)), gain: total, descent: total};
+    const turnaround = segments.at(-1).concat(reversed[0].slice(1));
+    routed = {segments: segments.slice(0, -1).concat([turnaround], reversed.slice(1)), gain: total, descent: total};
   } else {
     points = waypoints;
-    routed = {track: reversed, gain: descent, descent: gain};
+    routed = {segments: reversed, gain: descent, descent: gain};
   }
   render();
 }
@@ -218,19 +307,44 @@ $('locate').onclick=()=>{if(!navigator.geolocation){$('message').textContent='Lo
 const title=()=>$('name').value.trim()||'Untitled trail';
 const read=()=>JSON.parse(localStorage.getItem('trail-compass.routes')||'[]');
 $('save').onclick=()=>{try{const routes=read();routeId??=Date.now().toString(36);localStorage.setItem('trail-compass.routes',JSON.stringify([...routes.filter(r=>r.id!==routeId),{id:routeId,name:title(),points,center,zoom,routed}]));$('message').textContent='Route saved in this browser.'}catch{$('message').textContent='Storage unavailable. Export GPX to keep your route.'}};
-function load(r){
-  if(points.length&&!confirm('Replace the current route in the editor?'))return;
+function load(r, fit = false){
+  if(points.length&&!confirm('Replace the current route in the editor?'))return false;
   routeId=r?.id;points=r?.points||[];$('name').value=r?.name||'Untitled trail';history=[];future=[];
   cancelRouting();
   routed = r?.routed || null;
-  if(r){center=r.center;zoom=r.zoom}tiles();
+  if (fit) fitRoute(routeSegments());
+  else if(r){center=r.center;zoom=r.zoom}
+  tiles();
   if(routed){$('routing').textContent=routed.gain == null ? 'Elevation data unavailable for this trail.' : '';$('retry').hidden=true;render()}else update();$('message').textContent='';$('saved').close();
+  return true;
 }
 $('library').onclick=()=>{try{const routes=read();$('entries').textContent=routes.length?'':'No saved routes yet.';for(const r of routes){const b=document.createElement('button');b.textContent=r.name+' · '+r.points.length+' points';b.onclick=()=>load(r);$('entries').append(b)}$('saved').showModal()}catch{$('message').textContent='Saved routes unavailable.'}};
 $('fresh').onclick=()=>load(null);$('closeDialog').onclick=()=>$('saved').close();
+$('import').onclick = () => $('gpx').click();
+$('gpx').onchange = async () => {
+  const file = $('gpx').files[0];
+  if (!file) return;
+  $('gpx').value = '';
+  $('import').disabled = true;
+  try {
+    const xml = await file.text().catch(() => { throw Error('Could not open this GPX file.'); });
+    const route = parseGpx(xml, file.name);
+    if (load(route, true)) {
+      mode(false);
+      $('message').textContent = 'GPX imported.';
+    }
+  } catch (error) {
+    $('message').textContent = error.message;
+  } finally {
+    $('import').disabled = false;
+  }
+};
 $('export').onclick=()=>{
   const name=title().replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  const xml='<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="trail-compass" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>'+name+'</name><trkseg>\n'+track().map(([lat,lon,ele])=>'<trkpt lat="'+lat.toFixed(7)+'" lon="'+lon.toFixed(7)+'"'+(Number.isFinite(ele)?'><ele>'+ele+'</ele></trkpt>':'/>')).join('\n')+'\n</trkseg></trk></gpx>';
+  const segments = routeSegments().map(segment => '<trkseg>\n'+segment.map(([lat,lon,ele]) =>
+    '<trkpt lat="'+lat.toFixed(7)+'" lon="'+lon.toFixed(7)+'"'+(Number.isFinite(ele)?'><ele>'+ele+'</ele></trkpt>':'/>')
+  ).join('\n')+'\n</trkseg>');
+  const xml='<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="trail-compass" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>'+name+'</name>'+segments.join('\n')+'</trk></gpx>';
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([xml],{type:'application/gpx+xml'}));a.download=title()+'.gpx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
 new ResizeObserver(tiles).observe(map);tiles();update();
